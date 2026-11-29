@@ -90,7 +90,13 @@ export def --env --wrapped awsps [...args: string] {
     }
 }
 
-$env.config.hooks.pre_prompt = (
-    $env.config.hooks.pre_prompt | append {|| load_aws_profile}
-)
+let awsps_hook = {|| load_aws_profile}
+let awsps_hooks = ($env.config.hooks.pre_prompt? | default [])
+if not (
+    $awsps_hooks | any {|existing|
+        (try { $existing | to nuon --serialize } catch { "" }) == ($awsps_hook | to nuon --serialize)
+    }
+) {
+    $env.config.hooks.pre_prompt = ($awsps_hooks | append $awsps_hook)
+}
 load_aws_profile

@@ -1,12 +1,19 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
+use aws_profile_selector::home;
+use rustix::fs::OFlags;
+use rustix::process::geteuid;
 use std::collections::{BTreeMap, HashMap};
 use std::env;
-use std::fs;
-use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Read};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 
 const CONFIG_ENV: &str = "AWS_CONFIG_FILE";
 const CREDENTIALS_ENV: &str = "AWS_SHARED_CREDENTIALS_FILE";
+
+/// Native AWS files above this size are refused before any unbounded read.
+const MAX_SOURCE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// The only config values the selector displays.
 const DISPLAY_KEYS: [&str; 3] = ["sso_account_id", "region", "sso_role_name"];
@@ -44,7 +51,7 @@ struct Source {
 }
 
 pub fn read_aws_config() -> Result<Vec<Profile>> {
-    let home = env::home_dir();
+    let home = home::home_dir();
     let default_source = |label: &'static str, file: &'static str| -> Result<Source> {
         let home = home.as_ref().ok_or_else(|| {
             anyhow::anyhow!("unable to determine home directory for ~/.aws/{file}")
@@ -89,10 +96,41 @@ fn load_profiles(config: &Source, credentials: &Source) -> Result<Vec<Profile>> 
 }
 
 fn read_source(source: &Source) -> Result<Option<String>> {
-    match fs::read_to_string(&source.path) {
-        Ok(content) => Ok(Some(content)),
+    match open_source(&source.path) {
+        Ok(Some(mut file)) => {
+            let mut bytes = Vec::new();
+            file.by_ref()
+                .take(MAX_SOURCE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .with_context(|| {
+                    format!(
+                        "failed to read AWS {} file {}",
+                        source.label,
+                        source.path.display()
+                    )
+                })?;
+            ensure!(
+                bytes.len() as u64 <= MAX_SOURCE_BYTES,
+                "AWS {} file {} exceeds the {} byte limit",
+                source.label,
+                source.path.display(),
+                MAX_SOURCE_BYTES
+            );
+            String::from_utf8(bytes).map(Some).map_err(|_| {
+                anyhow::anyhow!(
+                    "AWS {} file {} is not valid UTF-8",
+                    source.label,
+                    source.path.display()
+                )
+            })
+        }
         // Absent default files are normal; an explicitly configured file must exist.
-        Err(error) if error.kind() == ErrorKind::NotFound && !source.required => Ok(None),
+        Ok(None) if !source.required => Ok(None),
+        Ok(None) => Err(anyhow::anyhow!(
+            "failed to read AWS {} file {}: file not found",
+            source.label,
+            source.path.display()
+        )),
         Err(error) => Err(error).with_context(|| {
             format!(
                 "failed to read AWS {} file {}",
@@ -101,6 +139,44 @@ fn read_source(source: &Source) -> Result<Option<String>> {
             )
         }),
     }
+}
+
+/// Opens an ordinary AWS file without blocking on FIFOs or devices.
+///
+/// Symlinks are supported: the resolved target must be a regular file owned by
+/// the caller (or root), not writable by group/other, and within the size cap.
+fn open_source(path: &Path) -> Result<Option<File>> {
+    let flags = OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(flags.bits() as i32)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|_| anyhow::anyhow!("cannot inspect the AWS file"))?;
+    ensure!(
+        metadata.is_file(),
+        "AWS configuration paths must resolve to a regular file"
+    );
+    ensure!(
+        metadata.uid() == 0 || metadata.uid() == geteuid().as_raw(),
+        "AWS configuration file has a foreign owner"
+    );
+    ensure!(
+        metadata.mode() & 0o022 == 0,
+        "AWS configuration file is writable by another user"
+    );
+    ensure!(
+        metadata.len() <= MAX_SOURCE_BYTES,
+        "AWS configuration file exceeds the {} byte limit",
+        MAX_SOURCE_BYTES
+    );
+    Ok(Some(file))
 }
 
 fn parse_contents(config: Option<&str>, credentials: Option<&str>) -> Vec<Profile> {

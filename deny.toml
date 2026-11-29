@@ -1,0 +1,44 @@
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+]
+
+[advisories]
+yanked = "deny"
+unmaintained = "all"
+unsound = "all"
+ignore = []
+unused-ignored-advisory = "deny"
+
+[licenses]
+confidence-threshold = 0.93
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "Unicode-3.0",
+    "Unlicense",
+]
+exceptions = []
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+deny = [
+    { crate = "openssl", reason = "no native TLS dependency is expected in this selector" },
+    { crate = "openssl-sys", reason = "no native TLS dependency is expected in this selector" },
+    { crate = "native-tls", reason = "no native TLS dependency is expected in this selector" },
+    { crate = "git2", reason = "no embedded Git implementation is expected" },
+    { crate = "paste", reason = "unmaintained proc-macro; prefer pastey or no macro" },
+]
+skip = [
+    { crate = "syn@2.0.119", reason = "derive_more (via crossterm/inquire) requires syn 2 while clap and serde derive use syn 3" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

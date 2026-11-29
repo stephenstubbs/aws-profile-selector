@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use std::{io, thread};
 
 use anyhow::{Result, bail, ensure};
-use rustix::process::{Pid, Signal, kill_process_group};
+use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
 use super::MAX_BYTES;
@@ -119,13 +119,19 @@ pub fn document(
     );
     let mut command = Command::new(executable);
     command.env_clear();
+    // Explicit context only: proxy/CA/TMPDIR/language support without passing
+    // any ambient 1Password service-account, Connect or session-token values.
     let context = [
         "HOME",
         "PATH",
         "USER",
         "LOGNAME",
         "LANG",
+        "LANGUAGE",
         "TERM",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
         "XDG_CONFIG_HOME",
         "XDG_RUNTIME_DIR",
         "XDG_SESSION_TYPE",
@@ -133,6 +139,19 @@ pub fn document(
         "DISPLAY",
         "WAYLAND_DISPLAY",
         "OP_CONFIG_DIR",
+        "OP_BIOMETRIC_UNLOCK_ENABLED",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "NIX_SSL_CERT_FILE",
+        "NIX_SSL_CERT_DIR",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
     ];
     for (name, value) in std::env::vars_os() {
         let name_text = name.to_string_lossy();
@@ -140,7 +159,6 @@ pub fn document(
             command.env(name, value);
         }
     }
-    command.env("OP_BIOMETRIC_UNLOCK_ENABLED", "true");
     command
         .args([
             "--account",
@@ -175,22 +193,33 @@ pub fn document(
         );
         receive(&stdout, &mut output)?;
         receive(&stderr, &mut diagnostic)?;
-        if output.is_some() && diagnostic.is_some() {
-            if let Some(status) = owned
+        if output.is_some() && diagnostic.is_some() && observed_exit(&owned.child)? {
+            // The leader is still a zombie, so its PID/PGID cannot be reused:
+            // kill any owned descendants before reaping the leader.
+            let _ = kill_process_group(Pid::from_child(&owned.child), Signal::KILL);
+            let status = owned
                 .child
-                .try_wait()
-                .map_err(|_| anyhow::anyhow!("cannot observe the 1Password process"))?
-            {
-                owned.reaped = true;
-                ensure!(
-                    status.success(),
-                    "1Password metadata retrieval failed; check the explicit account, vault, Document and desktop authorization"
-                );
-                return Ok(output.take().expect("received output"));
-            }
+                .wait()
+                .map_err(|_| anyhow::anyhow!("cannot reap the 1Password process"))?;
+            owned.reaped = true;
+            ensure!(
+                status.success(),
+                "1Password metadata retrieval failed; check the explicit account, vault, Document and desktop authorization"
+            );
+            return Ok(output.take().expect("received output"));
         }
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Observes child exit without reaping, so process-group cleanup stays safe.
+fn observed_exit(child: &Child) -> Result<bool> {
+    let status = waitid(
+        WaitId::Pid(Pid::from_child(child)),
+        WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+    )
+    .map_err(|_| anyhow::anyhow!("cannot observe the 1Password process"))?;
+    Ok(status.is_some())
 }
 
 pub fn default_executable() -> std::path::PathBuf {

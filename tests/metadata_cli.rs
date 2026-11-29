@@ -162,3 +162,44 @@ fn unchanged_catalogs_still_repair_private_permissions_without_exposing_data() {
         0o700
     );
 }
+
+#[test]
+fn explicit_target_never_chmods_a_caller_selected_parent() {
+    let fixture = Fixture::new();
+    let catalog = fixture.catalog();
+    let shared = fixture.path("shared");
+    fs::create_dir(&shared).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).unwrap();
+    let target = shared.join("awsconfig");
+    let output = fixture.run(&[
+        "config",
+        "install",
+        "--file",
+        catalog.to_str().unwrap(),
+        "--target",
+        target.to_str().unwrap(),
+    ]);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("must already be private"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::metadata(&shared).unwrap().mode() & 0o777, 0o755);
+    assert!(!target.exists());
+
+    let private = fixture.path("private");
+    fs::create_dir(&private).unwrap();
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+    let target = private.join("awsconfig");
+    success(fixture.run(&[
+        "config",
+        "install",
+        "--file",
+        catalog.to_str().unwrap(),
+        "--target",
+        target.to_str().unwrap(),
+    ]));
+    assert_eq!(fs::metadata(&private).unwrap().mode() & 0o777, 0o700);
+    assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o600);
+}

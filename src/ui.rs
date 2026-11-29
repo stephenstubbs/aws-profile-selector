@@ -3,6 +3,7 @@ use std::fmt;
 use anyhow::{Context, Result};
 use inquire::{InquireError, Select};
 
+use crate::cli::sanitize_display;
 use crate::config::Profile;
 
 pub fn select_profile(profiles: Vec<Profile>) -> Result<Option<String>> {
@@ -22,15 +23,15 @@ struct ProfileOption(Profile);
 
 impl fmt::Display for ProfileOption {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0.name)?;
+        write!(f, "{}", sanitize_display(&self.0.name))?;
         if let Some(account) = self.0.get_account_id() {
-            write!(f, " ({account})")?;
+            write!(f, " ({})", sanitize_display(account))?;
         }
         if let Some(region) = self.0.get_region() {
-            write!(f, " [{region}]")?;
+            write!(f, " [{}]", sanitize_display(region))?;
         }
         if let Some(role) = self.0.get_role_name() {
-            write!(f, " {{{role}}}")?;
+            write!(f, " {{{}}}", sanitize_display(role))?;
         }
         Ok(())
     }
@@ -66,5 +67,18 @@ mod tests {
             attributes: HashMap::new(),
         };
         assert_eq!(ProfileOption(profile).to_string(), "default");
+    }
+
+    #[test]
+    fn escapes_bidi_and_format_characters_for_display() {
+        let profile = Profile {
+            name: "a\u{202e}b".to_owned(),
+            attributes: HashMap::from([("region".to_owned(), "us\u{200f}-east-1".to_owned())]),
+        };
+        let rendered = ProfileOption(profile).to_string();
+        assert!(rendered.contains("a\\u{202e}b"), "{rendered}");
+        assert!(rendered.contains("us\\u{200f}-east-1"), "{rendered}");
+        assert!(!rendered.contains('\u{202e}'));
+        assert!(!rendered.contains('\u{200f}'));
     }
 }

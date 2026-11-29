@@ -74,3 +74,17 @@ fn a_private_boundary_does_not_allow_writable_children_or_workspace_paths() {
     fs::create_dir(root.path().join(".git")).unwrap();
     assert!(storage::safe_path(&writable.join("config")).is_err());
 }
+
+#[test]
+fn writable_ancestors_are_refused_even_when_the_immediate_parent_is_private() {
+    let root = tempdir().unwrap();
+    let home = root.path().join("home");
+    let private = home.join(".aws");
+    fs::create_dir_all(&private).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o777)).unwrap();
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(storage::safe_path(&private.join("config")).is_err());
+
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(storage::safe_path(&private.join("config")).is_ok());
+}

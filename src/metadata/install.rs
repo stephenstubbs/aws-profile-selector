@@ -1,12 +1,164 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, ensure};
+use serde::Serialize;
 
 use super::catalog::{Catalog, Values};
 use super::ini::{self, Section};
 
 pub const BEGIN: &str = "# >>> aws-profile-selector managed SSO metadata v1 >>>\n";
 pub const END: &str = "# <<< aws-profile-selector managed SSO metadata v1 <<<\n";
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Review {
+    pub profiles_added: Vec<ProfileSummary>,
+    pub profiles_removed: Vec<String>,
+    pub profiles_changed: Vec<ProfileChange>,
+    pub sessions_added: Vec<String>,
+    pub sessions_removed: Vec<String>,
+    pub sessions_changed: Vec<SessionChange>,
+    pub identity_changes: Vec<String>,
+    pub identity_approval_required: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileSummary {
+    pub name: String,
+    pub sso_host: Option<String>,
+    pub region: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileChange {
+    pub name: String,
+    pub fields: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionChange {
+    pub name: String,
+    pub host_before: Option<String>,
+    pub host_after: Option<String>,
+    pub region_before: Option<String>,
+    pub region_after: Option<String>,
+}
+
+/// Describes a safe, name/host-level review of a managed-section replacement.
+pub fn review(previous: Option<&Catalog>, incoming: &Catalog) -> Review {
+    let empty = Catalog::default();
+    let previous = previous.unwrap_or(&empty);
+    let mut review = Review::default();
+
+    let old_profiles = section_names(previous, "profile ");
+    let new_profiles = section_names(incoming, "profile ");
+    for name in new_profiles.difference(&old_profiles) {
+        review.profiles_added.push(summary(incoming, name));
+    }
+    review.profiles_removed = old_profiles
+        .difference(&new_profiles)
+        .map(|name| display_name(name))
+        .collect();
+    for name in old_profiles.intersection(&new_profiles) {
+        let fields = changed_profile_fields(previous, incoming, name);
+        if !fields.is_empty() {
+            review.profiles_changed.push(ProfileChange {
+                name: display_name(name),
+                fields,
+            });
+        }
+        if identity(previous, name) != identity(incoming, name) {
+            review.identity_changes.push(display_name(name));
+        }
+    }
+
+    let old_sessions = section_names(previous, "sso-session ");
+    let new_sessions = section_names(incoming, "sso-session ");
+    review.sessions_added = new_sessions
+        .difference(&old_sessions)
+        .map(|name| display_name(name))
+        .collect();
+    review.sessions_removed = old_sessions
+        .difference(&new_sessions)
+        .map(|name| display_name(name))
+        .collect();
+    for name in old_sessions.intersection(&new_sessions) {
+        let old = previous.sections.get(name);
+        let new = incoming.sections.get(name);
+        let change = SessionChange {
+            name: display_name(name),
+            host_before: old
+                .and_then(|values| values.get("sso_start_url"))
+                .and_then(|value| host(value)),
+            host_after: new
+                .and_then(|values| values.get("sso_start_url"))
+                .and_then(|value| host(value)),
+            region_before: old.and_then(|values| values.get("sso_region")).cloned(),
+            region_after: new.and_then(|values| values.get("sso_region")).cloned(),
+        };
+        if change.host_before != change.host_after || change.region_before != change.region_after {
+            review.sessions_changed.push(change);
+        }
+    }
+    review.identity_approval_required = !review.identity_changes.is_empty();
+    review
+}
+
+fn display_name(name: &str) -> String {
+    name.split_once(' ')
+        .map(|(_, rest)| rest.to_owned())
+        .unwrap_or_else(|| name.to_owned())
+}
+
+fn section_names(catalog: &Catalog, prefix: &str) -> BTreeSet<String> {
+    catalog
+        .sections
+        .keys()
+        .filter(|name| name.starts_with(prefix))
+        .cloned()
+        .collect()
+}
+
+fn summary(catalog: &Catalog, name: &str) -> ProfileSummary {
+    let effective = catalog.effective_profile(name);
+    ProfileSummary {
+        name: name.trim_start_matches("profile ").to_owned(),
+        sso_host: effective
+            .as_ref()
+            .and_then(|values| values.get("sso_start_url"))
+            .and_then(|value| host(value)),
+        region: effective.and_then(|values| values.get("region").cloned()),
+    }
+}
+
+fn changed_profile_fields(previous: &Catalog, incoming: &Catalog, name: &str) -> Vec<String> {
+    let keys = [
+        "sso_session",
+        "sso_account_id",
+        "sso_role_name",
+        "region",
+        "output",
+    ];
+    let old = previous.sections.get(name);
+    let new = incoming.sections.get(name);
+    keys.into_iter()
+        .filter(|key| {
+            old.and_then(|values| values.get(*key)) != new.and_then(|values| values.get(*key))
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+fn host(value: &str) -> Option<String> {
+    value
+        .strip_prefix("https://")?
+        .split('/')
+        .next()
+        .map(str::to_owned)
+}
 
 pub fn split_managed(text: &str) -> Result<(String, Option<Catalog>)> {
     let begin_count = text.matches(BEGIN).count();
@@ -200,6 +352,7 @@ fn identity(catalog: &Catalog, name: &str) -> Option<Values> {
             "sso_region",
             "sso_account_id",
             "sso_role_name",
+            "region",
         ]
         .contains(&key.as_str())
     });

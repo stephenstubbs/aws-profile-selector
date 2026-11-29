@@ -1,11 +1,12 @@
-use std::{env, fs, io::ErrorKind, io::Write, path::PathBuf};
+use std::{fs, io::ErrorKind, io::Write, path::PathBuf};
 
 use anyhow::{Context, Result};
+use aws_profile_selector::home;
 use aws_profile_selector::metadata::storage;
 use tempfile::NamedTempFile;
 
 fn current_profile_path() -> Result<PathBuf> {
-    Ok(env::home_dir()
+    Ok(home::home_dir()
         .context("Unable to determine home directory")?
         .join(".aws/current-profile"))
 }
@@ -25,7 +26,11 @@ pub fn activate(name: &str) -> Result<()> {
 
 pub fn current() -> Result<Option<String>> {
     let path = current_profile_path()?;
-    let snapshot = storage::snapshot(&path, false)?;
+    let mut snapshot = storage::snapshot(&path, false)?;
+    if snapshot.needs_protection() {
+        storage::private_file(&path)?;
+        snapshot = storage::snapshot(&path, true)?;
+    }
     if snapshot.bytes.is_empty() {
         return Ok(None);
     }

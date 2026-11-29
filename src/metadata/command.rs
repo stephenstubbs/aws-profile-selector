@@ -89,6 +89,7 @@ pub struct Report {
     pub sessions: usize,
     pub changed: bool,
     pub dry_run: bool,
+    pub review: install::Review,
 }
 
 fn text(bytes: &[u8]) -> Result<&str> {
@@ -99,19 +100,30 @@ fn read_catalog(path: &Path) -> Result<Catalog> {
     Catalog::parse(text(&storage::snapshot(path, true)?.bytes)?)
 }
 
-fn report(catalog: &Catalog, sources: usize, changed: bool, dry_run: bool) -> Report {
+fn report(
+    catalog: &Catalog,
+    sources: usize,
+    changed: bool,
+    dry_run: bool,
+    review: install::Review,
+) -> Report {
     Report {
         sources,
         profiles: catalog.profile_count(),
         sessions: catalog.session_count(),
         changed,
         dry_run,
+        review,
     }
 }
 
+fn review_for(before: &str, catalog: &Catalog) -> Result<install::Review> {
+    let (_, previous) = install::split_managed(before)?;
+    Ok(install::review(previous.as_ref(), catalog))
+}
+
 fn output(report: &Report) -> Result<()> {
-    println!("{}", serde_json::to_string(report)?);
-    Ok(())
+    crate::output::line(serde_json::to_string(report)?)
 }
 
 pub fn execute(command: ConfigCommand) -> Result<()> {
@@ -165,9 +177,16 @@ pub fn execute(command: ConfigCommand) -> Result<()> {
                 registry.sources.len(),
                 true,
                 false,
+                install::Review::default(),
             ))
         }
-        ConfigCommand::Validate { file } => output(&report(&read_catalog(&file)?, 0, false, true)),
+        ConfigCommand::Validate { file } => output(&report(
+            &read_catalog(&file)?,
+            0,
+            false,
+            true,
+            install::Review::default(),
+        )),
         ConfigCommand::Install {
             file,
             target,
@@ -177,8 +196,9 @@ pub fn execute(command: ConfigCommand) -> Result<()> {
         } => {
             let catalog = read_catalog(&file)?;
             let target = paths.target(target.as_deref())?;
-            let before = storage::snapshot(&target, false)?;
-            let merged = if accept_identity_change {
+            let before = storage::snapshot(&target.path, false)?;
+            let review = review_for(text(&before.bytes)?, &catalog)?;
+            let merged = if dry_run || accept_identity_change {
                 install::merge_with_identity_approval(text(&before.bytes)?, &catalog, adopt)?
             } else {
                 install::merge(text(&before.bytes)?, &catalog, adopt)?
@@ -186,9 +206,9 @@ pub fn execute(command: ConfigCommand) -> Result<()> {
             let changed = merged.as_bytes() != before.bytes || before.needs_protection();
             if !dry_run && changed {
                 let _lock = storage::lock(&paths.directory, Duration::from_secs(5))?;
-                storage::atomic_write(&target, &before, merged.as_bytes())?;
+                storage::atomic_write_target(&target, &before, merged.as_bytes())?;
             }
-            output(&report(&catalog, 0, changed, dry_run))
+            output(&report(&catalog, 0, changed, dry_run, review))
         }
         ConfigCommand::Sync {
             target,
@@ -203,7 +223,7 @@ pub fn execute(command: ConfigCommand) -> Result<()> {
                 "no metadata sources configured; bind a 1Password Document first"
             );
             let target = paths.target(target.as_deref())?;
-            let before = storage::snapshot(&target, false)?;
+            let before = storage::snapshot(&target.path, false)?;
             let cancellation = Cancellation::new()?;
             let overall = fetch::overall_deadline();
             let mut catalog = Catalog::default();
@@ -217,7 +237,8 @@ pub fn execute(command: ConfigCommand) -> Result<()> {
                 )?;
                 catalog.merge(Catalog::parse(text(&payload)?)?)?;
             }
-            let merged = if accept_identity_change {
+            let review = review_for(text(&before.bytes)?, &catalog)?;
+            let merged = if dry_run || accept_identity_change {
                 install::merge_with_identity_approval(text(&before.bytes)?, &catalog, adopt)?
             } else {
                 install::merge(text(&before.bytes)?, &catalog, adopt)?
@@ -233,37 +254,45 @@ pub fn execute(command: ConfigCommand) -> Result<()> {
                 );
                 cancellation.check()?;
                 if changed {
-                    storage::atomic_write(&target, &before, merged.as_bytes())?;
+                    storage::atomic_write_target(&target, &before, merged.as_bytes())?;
                 } else {
                     ensure!(
-                        storage::snapshot(&target, false)?.bytes == before.bytes,
+                        storage::snapshot(&target.path, false)?.bytes == before.bytes,
                         "configuration changed during retrieval; retry metadata sync"
                     );
                 }
             }
-            output(&report(&catalog, registry.sources.len(), changed, dry_run))
+            output(&report(
+                &catalog,
+                registry.sources.len(),
+                changed,
+                dry_run,
+                review,
+            ))
         }
         ConfigCommand::Clear { target, dry_run } => {
             let target = paths.target(target.as_deref())?;
-            let before = storage::snapshot(&target, false)?;
+            let before = storage::snapshot(&target.path, false)?;
+            let review = review_for(text(&before.bytes)?, &Catalog::default())?;
             let cleared = install::clear(text(&before.bytes)?)?;
             let changed = cleared.as_bytes() != before.bytes;
             if !dry_run && changed {
                 let _lock = storage::lock(&paths.directory, Duration::from_secs(5))?;
-                storage::atomic_write(&target, &before, cleared.as_bytes())?;
+                storage::atomic_write_target(&target, &before, cleared.as_bytes())?;
             }
-            output(&report(&Catalog::default(), 0, changed, dry_run))
+            output(&report(&Catalog::default(), 0, changed, dry_run, review))
         }
         ConfigCommand::Status { target } => {
             let (registry, _) = Registry::load(&paths)?;
             let target = paths.target(target.as_deref())?;
-            let config = storage::snapshot(&target, false)?;
+            let config = storage::snapshot(&target.path, false)?;
             let (_, managed) = install::split_managed(text(&config.bytes)?)?;
             output(&report(
                 &managed.unwrap_or_default(),
                 registry.sources.len(),
                 false,
                 false,
+                install::Review::default(),
             ))
         }
     }

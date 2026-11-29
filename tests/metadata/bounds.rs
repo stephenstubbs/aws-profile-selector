@@ -98,6 +98,32 @@ fn leader_exit_does_not_bypass_the_deadline_or_leave_a_descendant_writer() {
 }
 
 #[test]
+fn reaped_leaders_cannot_leave_closed_pipe_descendants_on_success_or_failure() {
+    for (successful, script) in [
+        (
+            true,
+            "cat '{catalog}'\n(sleep 1; printf late > '{marker}') >/dev/null 2>&1 &\nexit 0",
+        ),
+        (
+            false,
+            "printf 'private diagnostic' >&2\n(sleep 1; printf late > '{marker}') >/dev/null 2>&1 &\nexit 7",
+        ),
+    ] {
+        let fixture = Fixture::new();
+        fixture.bind("fixture-source", DOCUMENT);
+        let catalog = fixture.catalog();
+        let marker = fixture.path("late-write");
+        fixture.op(&script
+            .replace("{catalog}", &catalog.display().to_string())
+            .replace("{marker}", &marker.display().to_string()));
+        let result = fixture.run(&["config", "sync", "--timeout", "5"]);
+        assert_eq!(result.status.success(), successful, "{result:?}");
+        thread::sleep(Duration::from_millis(1500));
+        assert!(!marker.exists(), "descendant survived a reaped leader");
+    }
+}
+
+#[test]
 fn invalid_registry_fields_and_duplicate_sources_are_closed_without_value_leaks() {
     let fixture = Fixture::new();
     fixture.bind("fixture-source", DOCUMENT);

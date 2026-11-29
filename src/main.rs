@@ -5,6 +5,7 @@ mod state;
 mod ui;
 
 use anyhow::{Context, Result, bail, ensure};
+use aws_profile_selector::output;
 use aws_profile_selector::selection;
 use clap::Parser;
 use cli::Cli;
@@ -17,7 +18,7 @@ fn main() -> Result<()> {
     }
     if args.list {
         for profile in checked_profiles()? {
-            println!("{}", profile.name);
+            output::line(profile.name)?;
         }
         return Ok(());
     }
@@ -29,7 +30,7 @@ fn main() -> Result<()> {
         if args.json || args.context {
             emit(&args, name.as_deref())?;
         } else if let Some(name) = name {
-            println!("{name}");
+            output::line(name)?;
         }
         return Ok(());
     }
@@ -43,14 +44,11 @@ fn main() -> Result<()> {
         if args.current || args.context || args.json {
             emit(&args, None)?;
         } else {
-            println!(
-                "{}",
-                if removed {
-                    "AWS profile deactivated"
-                } else {
-                    "No active AWS profile to deactivate"
-                }
-            );
+            output::line(if removed {
+                "AWS profile deactivated"
+            } else {
+                "No active AWS profile to deactivate"
+            })?;
         }
         return Ok(());
     }
@@ -86,19 +84,16 @@ fn main() -> Result<()> {
     if args.current || args.context || args.json {
         emit(&args, Some(&name))?;
     } else {
-        println!("AWS profile activated: {name}");
+        output::line(format!("AWS profile activated: {name}"))?;
     }
     Ok(())
 }
 
 fn emit(args: &Cli, profile: Option<&str>) -> Result<()> {
     if args.json {
-        println!("{}", selection::json(profile)?);
+        output::line(selection::json(profile)?)?;
     } else {
-        println!(
-            "{}",
-            args.shell.unwrap_or_else(Shell::detect).command(profile)
-        );
+        output::line(args.shell.unwrap_or_else(Shell::detect).command(profile))?;
     }
     Ok(())
 }
@@ -111,9 +106,9 @@ fn checked_profiles() -> Result<Vec<config::Profile>> {
                 && profile
                     .attributes
                     .values()
-                    .all(|value| !value.chars().any(char::is_control))
+                    .all(|value| !value.chars().any(cli::is_display_unsafe))
         }),
-        "configured AWS profile metadata contains invalid characters"
+        "configured AWS profile metadata contains invalid display characters"
     );
     Ok(profiles)
 }

@@ -10,12 +10,19 @@ use rustix::process::geteuid;
 use tempfile::NamedTempFile;
 
 use super::MAX_BYTES;
+use crate::home;
 
 #[derive(Clone, Debug)]
 pub struct Paths {
     pub home: PathBuf,
     pub directory: PathBuf,
     pub sources: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+pub struct Target {
+    pub path: PathBuf,
+    pub selector_owned_parent: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -41,7 +48,7 @@ impl Paths {
             geteuid().as_raw() != 0,
             "run AWS metadata management as your normal user, not root"
         );
-        let home = std::env::home_dir()
+        let home = home::home_dir()
             .ok_or_else(|| anyhow::anyhow!("HOME is required for metadata management"))?;
         let config = std::env::var_os("XDG_CONFIG_HOME")
             .filter(|value| !value.is_empty())
@@ -56,9 +63,9 @@ impl Paths {
         })
     }
 
-    pub fn target(&self, explicit: Option<&Path>) -> Result<PathBuf> {
+    pub fn target(&self, explicit: Option<&Path>) -> Result<Target> {
         let default = self.home.join(".aws/config");
-        let target = if let Some(path) = explicit {
+        let path = if let Some(path) = explicit {
             path.to_owned()
         } else {
             if let Some(path) = std::env::var_os("AWS_CONFIG_FILE").filter(|v| !v.is_empty()) {
@@ -67,10 +74,13 @@ impl Paths {
                     "AWS_CONFIG_FILE selects another destination; use an explicit --target outside a workspace"
                 );
             }
-            default
+            default.clone()
         };
-        safe_path(&target)?;
-        Ok(target)
+        safe_path(&path)?;
+        Ok(Target {
+            selector_owned_parent: path == default,
+            path,
+        })
     }
 }
 
@@ -109,17 +119,22 @@ pub fn safe_path(path: &Path) -> Result<()> {
     for parent in directory.ancestors() {
         let meta = fs::metadata(parent)
             .map_err(|_| anyhow::anyhow!("cannot inspect metadata ancestors"))?;
-        ensure!(
-            meta.uid() == 0 || meta.uid() == geteuid().as_raw(),
-            "metadata parent has a foreign owner"
-        );
+        // The filesystem root is the trust anchor and cannot be replaced by a
+        // directory rename. Some sandboxes map it to an unmapped uid; require
+        // it to be non-writable instead of owned by the caller.
+        if parent != Path::new("/") {
+            ensure!(
+                meta.uid() == 0 || meta.uid() == geteuid().as_raw(),
+                "metadata parent has a foreign owner: {} (uid {}, expected {} or 0)",
+                parent.display(),
+                meta.uid(),
+                geteuid().as_raw()
+            );
+        }
         ensure!(
             meta.mode() & 0o022 == 0 || meta.mode() & 0o1000 != 0,
             "metadata parent is writable by another user"
         );
-        if meta.uid() == geteuid().as_raw() && meta.mode() & 0o077 == 0 {
-            break;
-        }
     }
     Ok(())
 }
@@ -161,6 +176,31 @@ pub fn private_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
+pub fn private_file(path: &Path) -> Result<()> {
+    safe_path(path)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("invalid metadata file path"))?;
+    let directory = fs::metadata(parent)
+        .map_err(|_| anyhow::anyhow!("cannot inspect metadata file directory"))?;
+    ensure!(
+        directory.is_dir() && directory.uid() == geteuid().as_raw(),
+        "metadata file directory has a foreign owner"
+    );
+    ensure!(
+        directory.mode() & 0o077 == 0,
+        "metadata file directory must already be private (0700)"
+    );
+    let meta = fs::symlink_metadata(path)
+        .map_err(|_| anyhow::anyhow!("cannot inspect private metadata file"))?;
+    ensure!(
+        meta.is_file() && !meta.file_type().is_symlink() && meta.uid() == geteuid().as_raw(),
+        "private metadata file must be an owned regular file"
+    );
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .map_err(|_| anyhow::anyhow!("cannot restrict metadata file permissions"))
+}
+
 pub fn snapshot(path: &Path, private: bool) -> Result<Snapshot> {
     safe_path(path)?;
     let flags = OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
@@ -196,7 +236,7 @@ pub fn snapshot(path: &Path, private: bool) -> Result<Snapshot> {
     );
     ensure!(
         !private || meta.mode() & 0o077 == 0,
-        "source registry must have private permissions"
+        "private metadata file must have private permissions"
     );
     ensure!(meta.len() <= MAX_BYTES as u64, "metadata file is oversized");
     let mut bytes = Vec::new();
@@ -223,6 +263,24 @@ pub fn snapshot(path: &Path, private: bool) -> Result<Snapshot> {
 }
 
 pub fn atomic_write(path: &Path, expected: &Snapshot, contents: &[u8]) -> Result<()> {
+    atomic_write_with(path, expected, contents, true)
+}
+
+pub fn atomic_write_target(target: &Target, expected: &Snapshot, contents: &[u8]) -> Result<()> {
+    atomic_write_with(
+        &target.path,
+        expected,
+        contents,
+        target.selector_owned_parent,
+    )
+}
+
+fn atomic_write_with(
+    path: &Path,
+    expected: &Snapshot,
+    contents: &[u8],
+    selector_owned_parent: bool,
+) -> Result<()> {
     ensure!(
         contents.len() <= MAX_BYTES,
         "generated metadata is oversized"
@@ -230,7 +288,11 @@ pub fn atomic_write(path: &Path, expected: &Snapshot, contents: &[u8]) -> Result
     let parent = path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("invalid metadata path"))?;
-    private_directory(parent)?;
+    if selector_owned_parent {
+        private_directory(parent)?;
+    } else {
+        require_private_existing_directory(parent)?;
+    }
     let mut temporary = NamedTempFile::new_in(parent)
         .map_err(|_| anyhow::anyhow!("cannot stage private metadata"))?;
     temporary
@@ -260,6 +322,26 @@ pub fn atomic_write(path: &Path, expected: &Snapshot, contents: &[u8]) -> Result
     File::open(parent)?
         .sync_all()
         .map_err(|_| anyhow::anyhow!("cannot sync metadata directory"))?;
+    Ok(())
+}
+
+/// Validates a caller-selected destination directory without ever chmodding it.
+fn require_private_existing_directory(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path).map_err(|_| {
+        anyhow::anyhow!("custom --target parent must already exist and be a private directory")
+    })?;
+    ensure!(
+        meta.is_dir() && !meta.file_type().is_symlink(),
+        "custom --target parent must be a real directory"
+    );
+    ensure!(
+        meta.uid() == geteuid().as_raw(),
+        "custom --target parent has a foreign owner"
+    );
+    ensure!(
+        meta.mode() & 0o077 == 0,
+        "custom --target parent must already be private (0700); the selector never changes permissions on caller-selected directories"
+    );
     Ok(())
 }
 

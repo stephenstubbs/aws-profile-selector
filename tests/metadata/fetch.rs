@@ -27,7 +27,14 @@ fn sync_uses_explicit_human_account_references_and_strips_other_credential_conte
         .unwrap();
     let stdout = success(output);
     assert!(!stdout.contains("111111111111"));
-    assert!(!stdout.contains("example.invalid"));
+    // The dry-run report intentionally names the reviewed SSO host; it never
+    // includes account identifiers, Documents or credential values.
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        report["review"]["profilesAdded"][0]["ssoHost"],
+        "example.invalid"
+    );
+    assert_eq!(report["review"]["profilesAdded"][0]["region"], "eu-west-1");
     let args = fs::read_to_string(fixture.path("args")).unwrap();
     assert_eq!(
         args.lines().collect::<Vec<_>>(),
@@ -45,7 +52,8 @@ fn sync_uses_explicit_human_account_references_and_strips_other_credential_conte
     let environment = fs::read_to_string(fixture.path("env")).unwrap();
     assert!(!environment.contains("canary"));
     assert!(!environment.contains("OP_SERVICE_ACCOUNT_TOKEN"));
-    assert!(environment.contains("OP_BIOMETRIC_UNLOCK_ENABLED=true"));
+    assert!(environment.contains("OP_BIOMETRIC_UNLOCK_ENABLED=false"));
+    assert!(!environment.contains("AWS_SECRET_ACCESS_KEY"));
     assert!(
         fs::read_to_string(fixture.path(".aws/config"))
             .unwrap()
@@ -151,4 +159,47 @@ fn configuration_edits_during_document_retrieval_are_not_overwritten() {
         fs::read_to_string(fixture.path(".aws/config")).unwrap(),
         "[profile concurrent]\nregion=us-west-2\n"
     );
+}
+
+#[test]
+fn proxy_ca_tmpdir_language_and_biometric_choice_are_preserved_without_tokens() {
+    let fixture = Fixture::new();
+    fixture.bind("fixture-source", DOCUMENT);
+    let catalog = fixture.catalog();
+    fs::create_dir(fixture.path("tmpdir")).unwrap();
+    fixture.op(&format!(
+        "env > '{}'\ncat '{}'",
+        fixture.path("env").display(),
+        catalog.display()
+    ));
+    let output = fixture
+        .command()
+        .env("https_proxy", "http://proxy.invalid:8080")
+        .env("HTTPS_PROXY", "http://proxy.invalid:8081")
+        .env("SSL_CERT_FILE", "/private/ca.pem")
+        .env("NIX_SSL_CERT_FILE", "/private/nix-ca.pem")
+        .env("TMPDIR", fixture.path("tmpdir"))
+        .env("LANGUAGE", "fr_FR:fr")
+        .env("OP_BIOMETRIC_UNLOCK_ENABLED", "false")
+        .env("OP_SERVICE_ACCOUNT_TOKEN", "fictional-service-canary")
+        .env("OP_CONNECT_TOKEN", "fictional-connect-canary")
+        .args(["config", "sync"])
+        .output()
+        .unwrap();
+    success(output);
+    let environment = fs::read_to_string(fixture.path("env")).unwrap();
+    for expected in [
+        "https_proxy=http://proxy.invalid:8080",
+        "HTTPS_PROXY=http://proxy.invalid:8081",
+        "SSL_CERT_FILE=/private/ca.pem",
+        "NIX_SSL_CERT_FILE=/private/nix-ca.pem",
+        "LANGUAGE=fr_FR:fr",
+        "OP_BIOMETRIC_UNLOCK_ENABLED=false",
+    ] {
+        assert!(environment.contains(expected), "missing {expected}");
+    }
+    assert!(environment.contains(&format!("TMPDIR={}", fixture.path("tmpdir").display())));
+    assert!(!environment.contains("canary"));
+    assert!(!environment.contains("OP_SERVICE_ACCOUNT_TOKEN"));
+    assert!(!environment.contains("OP_CONNECT_TOKEN"));
 }

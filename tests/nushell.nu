@@ -28,6 +28,8 @@ def --env main [binary?: string] {
         let hooks = ($env.config.hooks.pre_prompt | length)
         source ../shell/awsps.nu
         assert equal ($env.config.hooks.pre_prompt | length) ($hooks + 1)
+        source ../shell/awsps.nu
+        assert equal ($env.config.hooks.pre_prompt | length) ($hooks + 1)
         let current = ($env.HOME | path join .aws current-profile)
 
         awsps -a fixture-a

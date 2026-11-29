@@ -18,7 +18,7 @@
     let
       inherit (nixpkgs) lib;
       manifest = (lib.importTOML ./Cargo.toml).package;
-      # nixpkgs 26.11 dropped x86_64-darwin; darwin stdenv has no Intel bootstrap files
+      # nixpkgs 26.11 dropped Intel macOS; darwin stdenv has no Intel bootstrap files
       supportedSystems = [
         "x86_64-linux"
         "aarch64-linux"
@@ -43,11 +43,20 @@
           ./src
           ./tests
           ./shell
+          (lib.fileset.maybeMissing ./deny.toml)
+          (lib.fileset.maybeMissing ./rust-toolchain.toml)
+          (lib.fileset.maybeMissing ./README.md)
+          (lib.fileset.maybeMissing ./flake.nix)
+          (lib.fileset.maybeMissing ./scripts)
         ];
       };
       shellIntegration = "share/${manifest.name}/awsps.nu";
     in
     {
+      # Capability marker for consumers that must distinguish the reviewed
+      # security fixes from the older context/config-v1 package.
+      awsProfileSecurityVersion = 1;
+
       overlays.default = lib.composeManyExtensions [
         rust-overlay.overlays.default
         (
@@ -57,6 +66,43 @@
               cargo = final.rustToolchain;
               rustc = final.rustToolchain;
             };
+            rustMsrv = prev.rust-bin.stable."1.85.0".default;
+            rustPlatformMsrv = prev.makeRustPlatform {
+              cargo = rustMsrv;
+              rustc = rustMsrv;
+            };
+            mkPackage =
+              rustPlatform:
+              rustPlatform.buildRustPackage {
+                pname = manifest.name;
+                inherit (manifest) version;
+                src = source;
+                cargoLock.lockFile = ./Cargo.lock;
+                nativeCheckInputs = [
+                  prev.bash
+                  prev.coreutils
+                ];
+                passthru = {
+                  awsProfileContextVersion = 1;
+                  awsProfileConfigVersion = 1;
+                  awsProfileSecurityVersion = 1;
+                };
+
+                postInstall = ''
+                  install -Dm644 shell/awsps.nu "$out/${shellIntegration}"
+                  install -Dm644 shell/awsps.bash "$out/share/${manifest.name}/awsps.bash"
+                '';
+
+                meta = {
+                  inherit (manifest) description;
+                  homepage = manifest.repository;
+                  license = lib.licenses.mit;
+                  mainProgram = manifest.name;
+                  platforms = supportedSystems;
+                };
+              };
+            base = mkPackage rustPlatform;
+            baseMsrv = mkPackage rustPlatformMsrv;
           in
           {
             rustToolchain = prev.rust-bin.stable.latest.default.override {
@@ -66,31 +112,19 @@
               ];
             };
 
-            aws-profile-selector = rustPlatform.buildRustPackage {
-              pname = manifest.name;
-              inherit (manifest) version;
-              src = source;
-              cargoLock.lockFile = ./Cargo.lock;
-              nativeCheckInputs = [
-                prev.bash
-                prev.coreutils
-              ];
-              passthru = {
-                awsProfileContextVersion = 1;
-                awsProfileConfigVersion = 1;
+            aws-profile-selector = base // {
+              passthru = base.passthru // {
+                basePackage = base;
               };
-
-              postInstall = ''
-                install -Dm644 shell/awsps.nu "$out/${shellIntegration}"
-                install -Dm644 shell/awsps.bash "$out/share/${manifest.name}/awsps.bash"
-              '';
-
-              meta = {
-                inherit (manifest) description;
-                homepage = manifest.repository;
-                license = lib.licenses.mit;
-                mainProgram = manifest.name;
-                platforms = supportedSystems;
+            };
+            aws-profile-selector-base = base // {
+              passthru = base.passthru // {
+                basePackage = base;
+              };
+            };
+            aws-profile-selector-msrv = baseMsrv // {
+              passthru = baseMsrv.passthru // {
+                basePackage = baseMsrv;
               };
             };
           }
@@ -99,11 +133,34 @@
 
       packages = forEachSystem (pkgs: {
         default = pkgs.aws-profile-selector;
-        inherit (pkgs) aws-profile-selector;
+        inherit (pkgs) aws-profile-selector aws-profile-selector-base;
       });
 
       checks = forEachSystem (pkgs: {
         package = pkgs.aws-profile-selector;
+        msrv = pkgs.aws-profile-selector-msrv.overrideAttrs (_: {
+          pname = "${manifest.name}-msrv";
+          buildPhase = ''
+            runHook preBuild
+            cargo clippy --offline --locked --all-targets -- -D warnings
+            cargo test --offline --locked --all-targets
+            runHook postBuild
+          '';
+          doCheck = false;
+          installPhase = "touch $out";
+          postInstall = "";
+        });
+        security-contract = pkgs.runCommand "${manifest.name}-security-contract" { } ''
+          [ "${toString self.awsProfileSecurityVersion}" = "1" ]
+          [ "${toString pkgs.aws-profile-selector.passthru.awsProfileContextVersion}" = "1" ]
+          [ "${toString pkgs.aws-profile-selector.passthru.awsProfileConfigVersion}" = "1" ]
+          [ "${toString pkgs.aws-profile-selector.passthru.awsProfileSecurityVersion}" = "1" ]
+          [ "${toString pkgs.aws-profile-selector.passthru.basePackage.passthru.awsProfileSecurityVersion}" = "1" ]
+          [ "${pkgs.aws-profile-selector.passthru.basePackage.outPath}" = "${pkgs.aws-profile-selector.outPath}" ]
+          [ "${pkgs.aws-profile-selector-base.outPath}" = "${pkgs.aws-profile-selector.outPath}" ]
+          [ "${toString pkgs.aws-profile-selector-msrv.passthru.awsProfileSecurityVersion}" = "1" ]
+          touch "$out"
+        '';
         clippy = pkgs.aws-profile-selector.overrideAttrs (_: {
           pname = "${manifest.name}-clippy";
           buildPhase = ''

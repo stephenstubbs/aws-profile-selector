@@ -51,8 +51,9 @@ aws-profile-selector -c -n dev --shell nu
 ```
 
 `--activate`, `--new`, and `--deactivate` are mutually exclusive.
-Profile names must be nonempty and contain no control characters or surrounding
-whitespace. Use **↑/↓**, type to filter, and **Enter** to select.
+Profile names must be nonempty and contain no control characters, no Unicode
+bidirectional/format controls, and no surrounding whitespace. Use **↑/↓**, type
+to filter, and **Enter** to select.
 **Esc** or **Ctrl+C** cancels without changing the saved selection.
 
 Profiles come from `~/.aws/config` and `~/.aws/credentials`, including `default`
@@ -60,6 +61,20 @@ and credentials-only profiles. `AWS_CONFIG_FILE` and
 `AWS_SHARED_CREDENTIALS_FILE` override those paths. Missing default files are
 allowed; missing or unreadable explicit overrides are errors.
 Only account ID, region, and SSO role metadata from config are displayed.
+
+Configuration reads are bounded: each native file must resolve to a regular
+file owned by you (or root), must not be writable by group/other, and must be at
+most 4 MiB. FIFOs, devices, directories and oversized files are refused before
+reading, so a broken dotfile sync cannot hang selection. Symlinked `config` and
+`credentials` files remain supported when the resolved target satisfies those
+rules; a symlink that resolves to a FIFO or device is refused. Writing through
+a symlinked `~/.aws` destination is still intentionally refused.
+
+Home resolution uses the native `HOME` value only. Missing, empty, relative or
+parent-traversing values fail closed with an explicit error; the selector does
+not fall back to a passwd database or silently write relative to the current
+directory. Set a normal absolute `HOME` before using selection or metadata
+commands.
 
 ```ini
 [default]
@@ -81,7 +96,15 @@ The CLI cannot modify its parent shell: a shell integration must read that file.
 `--current` instead prints a safely quoted shell command and never changes the
 file. Syntax is detected from the basename of `$SHELL`; use `--shell posix`
 (`sh`, `bash`, `zsh`), `--shell fish`, or `--shell nu` to override it.
-Errors go to stderr, leaving stdout usable for command capture.
+Errors go to stderr, leaving stdout usable for command capture. A closed stdout
+pipe, such as `aws-profile-selector -l | head -1`, ends successfully instead of
+panicking.
+
+The saved selection is always written `0600` inside a `0700` directory. If an
+older copy is group/other-readable, it is migrated to `0600` only when its
+directory is already private and owned by you; otherwise the selector refuses to
+use it and tells you to rewrite it. Caller-selected metadata `--target` parents
+are never chmodded.
 
 ### Bash and Nushell integration
 
@@ -127,7 +150,8 @@ awsps -c -d              # Disable only this shell, keeping the saved profile
 awsps -d                 # Clear the saved profile and this shell's override
 ```
 
-The script appends a pre-prompt hook without replacing existing hooks.
+The script adds its pre-prompt hook once without replacing existing hooks; re-sourcing
+the module detects the existing hook instead of appending a duplicate.
 Current-shell overrides, including deactivation, survive subsequent prompts.
 Failures, cancellation, help, listing and metadata management do not discard an
 override. A successful persistent selection resumes saved-default loading.
@@ -155,7 +179,14 @@ aws-profile-selector --activate example-dev --json
 Persistent context is emitted only after successful persistence. `--context`
 with `--shell posix`, `fish` or `nu` emits that shell's assignment/unset syntax.
 Legacy output is unchanged when neither `--context` nor `--json` is requested.
-Packages advertise `awsProfileContextVersion = 1` and `awsProfileConfigVersion = 1`.
+Packages advertise `awsProfileContextVersion = 1`,
+`awsProfileConfigVersion = 1`, and the separate
+`awsProfileSecurityVersion = 1` capability. The flake also exports
+`awsProfileSecurityVersion = 1` at top level, so a consumer can require the
+reviewed security fixes instead of silently accepting the older context/config
+capability. `passthru.basePackage` and
+`packages.${system}.aws-profile-selector-base` expose the same unwrapped base
+artifact; `checks.security-contract` guards those markers and identities.
 
 ## Confidential SSO configuration distribution
 
@@ -206,21 +237,45 @@ Authorize the desktop integration first. Standalone builds use native `op`;
 `AWS_PROFILE_SELECTOR_OP_EXECUTABLE` can select a trusted executable. Managed
 NixOS integration pins the reviewed desktop CLI wrapper.
 
+The backend keeps an explicit environment allowlist: locale, proxy variables
+(`https_proxy`, `HTTPS_PROXY`, and their/all/no-proxy forms), custom CA variables
+(`SSL_CERT_FILE`, `SSL_CERT_DIR`, `NIX_SSL_CERT_FILE`, `NIX_SSL_CERT_DIR`),
+`TMPDIR`/`TMP`/`TEMP`, desktop/session context, and `LANGUAGE`. It never forwards
+1Password tokens, AWS keys, Pulumi/GitHub tokens or other ambient secrets.
+`OP_BIOMETRIC_UNLOCK_ENABLED` is inherited only when you set it; sync does not
+force biometric unlock or prompt on the terminal.
+
 Sync publishes one validated, atomic managed section in `~/.aws/config`; unrelated
 sections are preserved. Sources must contain SSO metadata only. Access keys,
 session tokens, credential processes, executable pagers, unknown settings,
-unresolved sessions and unsafe paths are rejected. Paths must be outside
-workspaces and the Nix store; symlinks/hardlinks and foreign/writable files are
-refused. Installed files/directories are private (0600/0700).
+unresolved sessions and unsafe paths are rejected. Every ancestor of a managed
+path must be owned by you (or root) and not writable by another user; the check
+does not stop at the first private directory. Paths must be outside workspaces
+and the Nix store; symlinks/hardlinks and foreign/writable files are refused.
+Installed files/directories are private (0600/0700).
+
+A caller-selected `--target` must already have an owned `0700` parent. The
+selector validates it and never changes its permissions; use the default
+`~/.aws/config` target, or create and protect a custom directory yourself.
 
 Existing matching profiles require explicit `config sync --adopt`. Adoption
 accepts equivalent SSO metadata only, including legacy inline fields. It never
 drops additional settings or silently changes account/role identity.
 Explicit existing login-session names must also match. Changing an already
-managed principal requires reviewed `--accept-identity-change`, independently
-of `--adopt`.
+managed principal, region or SSO host requires reviewed
+`--accept-identity-change`, independently of `--adopt`.
 Unmanaged references prevent destructive retirement of managed sessions/profiles.
 Observed concurrent edits and source-binding changes refuse installation.
+
+Every install/sync/clear report includes a safe review of added, removed and
+changed profiles, plus added/removed/changed SSO sessions with before/after
+hosts and regions. Profile additions include the resolved SSO host and region,
+so a new or renamed profile pointing at an unexpected host is visible in a
+`--dry-run` before any write. An identity-changing `--dry-run` reports the full
+diff and `identityApprovalRequired: true` without requiring approval; the
+corresponding real write still refuses to proceed without
+`--accept-identity-change`. The report never includes account identifiers,
+1Password references or credential values.
 
 `AWS_CONFIG_FILE` selecting another destination requires an explicit, safe
 `--target ABSOLUTE_PATH`. Sync does not change `HOME` or credential-cache paths.
@@ -260,10 +315,22 @@ aws-profile-selector --current --shell fish | source
 
 ## Development
 
-The flake provides the latest stable Rust toolchain available in its lock,
-including rustfmt, Clippy, rust-src, and rust-analyzer. Package builds use the
-same toolchain. Nix supports Linux on x86-64 and ARM64, and macOS on Apple
-Silicon. Nixpkgs 26.11 no longer supports Intel macOS.
+`Cargo.toml` declares Rust 1.85 (the edition 2024 floor) and
+`rust-toolchain.toml` pins 1.85.0 for rustup users. The flake provides the latest
+stable Rust toolchain available in its lock, including rustfmt, Clippy, rust-src,
+and rust-analyzer. Package builds use that toolchain. Nix supports
+`x86_64-linux`, `aarch64-linux`, and `aarch64-darwin` (Apple Silicon). Nixpkgs
+26.11 no longer supports Intel macOS.
+
+The flake runs a real `checks.msrv` Clippy-and-test gate with rust-overlay's
+Rust 1.85.0 toolchain; it was executed on x86_64-linux, so 1.85 is the tested
+floor there.
+The direct shell environment used for the audit provided Rust 1.100 and no
+rustup; `scripts/check-msrv.sh` reports that limit explicitly and otherwise
+runs the locked tests and Clippy with 1.85. The other declared platforms are
+configuration, not a claim that they were built on this host. `tests/policy.rs`
+guards the MSRV, platform, dependency-policy and shell-configuration
+declarations.
 
 ```sh
 direnv allow
@@ -271,13 +338,17 @@ direnv reload
 cargo test --locked --all-targets
 cargo clippy --locked --all-targets -- -D warnings
 cargo fmt --all -- --check
-cargo deny check advisories
+cargo deny check
+scripts/check-msrv.sh
 bash tests/bash.sh target/debug/aws-profile-selector
 nu --no-config-file tests/nushell.nu target/debug/aws-profile-selector
 python3 tests/interactive.py target/debug/aws-profile-selector
 nix flake check --print-build-logs
 ```
 
+`deny.toml` makes licences, bans, sources and advisories explicit: only named
+licences are allowed, wildcard and duplicate versions are denied, only crates.io
+is accepted, and yanked/unmaintained/unsound advisories fail without ignores.
 Flake checks build and test the release package, check Clippy and formatting,
 and exercise both integrations and POSIX/Fish/Nushell quoting in isolation.
 Twelve bounded real-PTY cases cover visible interactive menus, persistence and
